@@ -24,6 +24,7 @@ import type { Message } from "@earendil-works/pi-ai";
 import { complete, getModel } from "@earendil-works/pi-ai/compat";
 import type { ExtensionAPI, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { BorderedLoader, convertToLlm, serializeConversation } from "@earendil-works/pi-coding-agent";
+import { noThinking, stripInlineReasoning } from "./lib/reasoning";
 
 type HandoffMode = "compact" | "full";
 
@@ -194,15 +195,18 @@ export default function (pi: ExtensionAPI) {
 					const response = await complete(
 						model,
 						{ systemPrompt: SYSTEM_PROMPT, messages: [userMessage] },
-						{ apiKey: auth.apiKey, headers: auth.headers, signal },
+						{ apiKey: auth.apiKey, headers: auth.headers, ...noThinking, signal },
 					);
 					if (response.stopReason === "aborted") {
 						return null;
 					}
-					return response.content
-						.filter((c): c is { type: "text"; text: string } => c.type === "text")
-						.map((c) => c.text)
-						.join("\n");
+					// Strip inline reasoning so it cannot leak into the handoff prompt
+					return stripInlineReasoning(
+						response.content
+							.filter((c): c is { type: "text"; text: string } => c.type === "text")
+							.map((c) => c.text)
+							.join("\n"),
+					);
 				};
 			} else {
 				// Full mode: send the whole session to leverage provider-side prompt caching.
@@ -238,7 +242,7 @@ export default function (pi: ExtensionAPI) {
 							apiKey: auth.apiKey,
 							headers: auth.headers,
 							env: auth.env,
-							reasoningEffort: "none",
+							...noThinking,
 							sessionId: getSessionId(currentSessionFile),
 							signal,
 						},
@@ -246,10 +250,13 @@ export default function (pi: ExtensionAPI) {
 					if (response.stopReason === "aborted") {
 						return null;
 					}
-					return response.content
-						.filter((c): c is { type: "text"; text: string } => c.type === "text")
-						.map((c) => c.text)
-						.join("\n");
+					// Strip inline reasoning so it cannot leak into the handoff prompt
+					return stripInlineReasoning(
+						response.content
+							.filter((c): c is { type: "text"; text: string } => c.type === "text")
+							.map((c) => c.text)
+							.join("\n"),
+					);
 				};
 			}
 

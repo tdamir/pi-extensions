@@ -39,6 +39,7 @@ import {
     type Focusable,
     type SelectItem,
 } from "@earendil-works/pi-tui";
+import { noThinking, stripInlineReasoning } from "./lib/reasoning";
 
 const NAME_PROMPT = `Generate a concise session name (3-6 words) for this conversation.
 The first user message is the main topic — base the name on it but consider the overall conversation.
@@ -280,19 +281,6 @@ function extractText(content: unknown): string {
 }
 
 /**
- * Strip reasoning that some models emit inline in text content — Thinke…​,
- * <thinking>…​ or <reasoning>…​ — whether the block is closed or truncated.
- */
-function stripInlineReasoning(text: string): string {
-    return text
-        .replace(/<[tT]hink(?:ing)?(?:\s[^>]*)?>[\s\S]*?<\/\s*[tT]hink(?:ing)?\s*>/g, "")
-        .replace(/<[rR]easoning(?:\s[^>]*)?>[\s\S]*?<\/\s*[rR]easoning\s*>/g, "")
-        // Unclosed tag (e.g. output truncated mid-reasoning): drop everything from the tag on
-        .replace(/<[tT]hink(?:ing)?(?:\s[^>]*)?>[\s\S]*$/g, "")
-        .replace(/<[rR]easoning(?:\s[^>]*)?>[\s\S]*$/g, "");
-}
-
-/**
  * Pull the session name out of a completion, tolerating leaked reasoning.
  * Thinking blocks are excluded outright; inline reasoning tags are stripped;
  * the last non-empty line wins (reasoning precedes the final answer).
@@ -466,12 +454,7 @@ async function generateWithModel(ctx: any, buildRequest: () => any) {
                 apiKey: auth.apiKey,
                 headers: auth.headers,
                 env: auth.env,
-                // Disable reasoning: omitting `reasoningEffort` is how pi-ai expresses
-                // "thinking off" (each adapter maps the omission to its provider's off
-                // value). Passing an invalid value like "none" is truthy and actually
-                // ENABLES thinking on some providers. `thinking.enabled: false` covers
-                // Google models; other APIs ignore it.
-                thinking: { enabled: false },
+                ...noThinking,
             },
         );
 

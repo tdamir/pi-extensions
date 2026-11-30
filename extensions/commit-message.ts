@@ -23,6 +23,7 @@ import { readFileSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
 import { complete } from "@earendil-works/pi-ai/compat";
 import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
+import { noThinking, stripInlineReasoning } from "./lib/reasoning";
 import {
 	type Focusable,
 	getNativeClipboard,
@@ -414,15 +415,18 @@ async function generateSuggestion(
 				apiKey: auth.apiKey,
 				headers: auth.headers,
 				env: auth.env,
-				reasoningEffort: "none",
+				...noThinking,
 			},
 		);
 
+		// Strip inline reasoning first so it cannot leak into the message
 		const message = cleanMessage(
-			response.content
-				.filter((c: { type: string }): c is { type: "text"; text: string } => c.type === "text")
-				.map((c: { text: string }) => c.text)
-				.join("\n"),
+			stripInlineReasoning(
+				response.content
+					.filter((c: { type: string }): c is { type: "text"; text: string } => c.type === "text")
+					.map((c: { text: string }) => c.text)
+					.join("\n"),
+			),
 		);
 
 		if (!message) {
