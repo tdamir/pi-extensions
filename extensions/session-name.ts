@@ -279,6 +279,43 @@ function extractText(content: unknown): string {
         .join("\n");
 }
 
+/**
+ * Strip reasoning that some models emit inline in text content — Thinke…​,
+ * <thinking>…​ or <reasoning>…​ — whether the block is closed or truncated.
+ */
+function stripInlineReasoning(text: string): string {
+    return text
+        .replace(/<[tT]hink(?:ing)?(?:\s[^>]*)?>[\s\S]*?<\/\s*[tT]hink(?:ing)?\s*>/g, "")
+        .replace(/<[rR]easoning(?:\s[^>]*)?>[\s\S]*?<\/\s*[rR]easoning\s*>/g, "")
+        // Unclosed tag (e.g. output truncated mid-reasoning): drop everything from the tag on
+        .replace(/<[tT]hink(?:ing)?(?:\s[^>]*)?>[\s\S]*$/g, "")
+        .replace(/<[rR]easoning(?:\s[^>]*)?>[\s\S]*$/g, "");
+}
+
+/**
+ * Pull the session name out of a completion, tolerating leaked reasoning.
+ * Thinking blocks are excluded outright; inline reasoning tags are stripped;
+ * the last non-empty line wins (reasoning precedes the final answer).
+ */
+function extractName(content: unknown): string {
+    const text = (Array.isArray(content) ? content : [])
+        .filter((c: any): c is { type: "text"; text: string } => c.type === "text" && typeof c.text === "string")
+        .map((c) => c.text)
+        .join("\n");
+
+    const lines = stripInlineReasoning(text)
+        .split("\n")
+        .map((line) => line.trim())
+        .filter(Boolean);
+
+    const name = (lines.at(-1) ?? "").replace(/^["']|["']$/g, "").trim();
+    // The prompt asks for 3-6 words; much longer means leaked reasoning, not a name —
+    // better to report "no name generated" than to set a paragraph as the session name
+    if (name.split(/\s+/).length > 10) return "";
+    // Clamp pathological length to a word boundary
+    return name.length > 60 ? name.slice(0, 60).replace(/\s+\S*$/, "").trim() : name;
+}
+
 /** Full branch as messages (for the full strategy). */
 function buildMessages(branch: SessionEntry[]): AgentMessage[] {
     const messages: AgentMessage[] = [];
@@ -429,16 +466,16 @@ async function generateWithModel(ctx: any, buildRequest: () => any) {
                 apiKey: auth.apiKey,
                 headers: auth.headers,
                 env: auth.env,
-                reasoningEffort: "none",
+                // Disable reasoning: omitting `reasoningEffort` is how pi-ai expresses
+                // "thinking off" (each adapter maps the omission to its provider's off
+                // value). Passing an invalid value like "none" is truthy and actually
+                // ENABLES thinking on some providers. `thinking.enabled: false` covers
+                // Google models; other APIs ignore it.
+                thinking: { enabled: false },
             },
         );
 
-        const name = response.content
-            .filter((c: any): c is { type: "text"; text: string } => c.type === "text")
-            .map((c) => c.text)
-            .join(" ")
-            .trim()
-            .replace(/^["']|["']$/g, "");
+        const name = extractName(response.content);
 
         if (!name) {
             ctx.ui.notify(`No name generated (model: ${model.provider}/${model.id})`, "warning");
