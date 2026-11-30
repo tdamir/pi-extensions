@@ -12,6 +12,13 @@
  * `tensorfold`/`speculative`/`exact_mode` diagnostics — and stores them as
  * `llama-swap-usage` custom entries in the session record.
  *
+ * The detected engine (llama.cpp, vLLM, tensorfold, OpenAI) is shown in the
+ * footer status line once it has been recognized, together with the response's
+ * `system_fingerprint` when the engine reports one (llama.cpp: build info like
+ * `b6000-6b4a3f0`, vLLM: `vllm-<version>-<hash>`). The status stays there for
+ * the rest of the session (left of the tok/s rate from tokens-per-second) and
+ * refreshes if the fingerprint changes, e.g. after a server upgrade or swap.
+ *
  * /swap-stats toggles a panel with aggregate stats (token throughput, rates,
  * draft acceptance) computed from the llama-swap-usage entries in the
  * session log, so it works across reloads and resumed sessions.
@@ -58,6 +65,7 @@ import { resolveServers } from "./config";
 import { exportWithStatsCommand } from "./commands/export-with-stats";
 import { llamaSwapUrlCommand } from "./commands/llama-swap-url";
 import { hideStatsPanel, swapStatsCommand } from "./commands/swap-stats";
+import { pickEngine } from "./engines";
 import { formatDiagnosticsLines, formatUsageSummary } from "./format";
 import { debugLog } from "./log";
 import { buildProvider } from "./providers";
@@ -71,8 +79,23 @@ export default async function (pi: ExtensionAPI) {
   }
 
   // ── Event handlers ──────────────────────────────────────────────────────
-  // Hide the /swap-stats panel when the session shuts down.
-  pi.on("session_shutdown", (_event, ctx) => hideStatsPanel(ctx.ui));
+  // Footer status key for the detected engine. Sorts before
+  // `tokens-per-sec`, so the engine shows up left of the tok/s rate.
+  const ENGINE_STATUS_KEY = "engine";
+  let lastEngineStatus: string | undefined;
+
+  pi.on("session_start", (_event, ctx) => {
+    lastEngineStatus = undefined;
+    ctx.ui.setStatus(ENGINE_STATUS_KEY, undefined);
+  });
+
+  // Hide the /swap-stats panel and the engine status when the session shuts
+  // down.
+  pi.on("session_shutdown", (_event, ctx) => {
+    hideStatsPanel(ctx.ui);
+    lastEngineStatus = undefined;
+    ctx.ui.setStatus(ENGINE_STATUS_KEY, undefined);
+  });
 
   // ── Providers ───────────────────────────────────────────────────────────
   const servers = resolveServers();
@@ -112,7 +135,7 @@ export default async function (pi: ExtensionAPI) {
   // Uses turn_end (not message_end) so the custom entry is appended AFTER
   // the assistant message entry is already persisted, keeping the record
   // attached directly below its message in the session file.
-  pi.on("turn_end", async (event) => {
+  pi.on("turn_end", async (event, ctx) => {
     const message = event.message;
     if (message.role !== "assistant") return;
     if (!providerIds.has(message.provider)) return;
@@ -124,6 +147,22 @@ export default async function (pi: ExtensionAPI) {
 
     record.server = message.provider;
     pi.appendEntry("llama-swap-usage", record);
+
+    // The engine is a property of the server/model, not of a single turn, so
+    // once detected it stays in the footer (unlike the tok/s rate). The
+    // fingerprint is shown next to it when the engine reports one; it can
+    // change mid-session (server restart/upgrade), so it is part of the key.
+    const engine = pickEngine(record);
+    if (engine) {
+      const fingerprint = record.systemFingerprint;
+      const status = fingerprint
+        ? `${ctx.ui.theme.fg("muted", engine.label)} ${ctx.ui.theme.fg("dim", fingerprint)}`
+        : ctx.ui.theme.fg("muted", engine.label);
+      if (status !== lastEngineStatus) {
+        lastEngineStatus = status;
+        ctx.ui.setStatus(ENGINE_STATUS_KEY, status);
+      }
+    }
   });
 
   // ── Entry renderers ─────────────────────────────────────────────────────
