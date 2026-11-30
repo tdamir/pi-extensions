@@ -156,7 +156,7 @@ export default async function (pi: ExtensionAPI) {
     if (engine) {
       const fingerprint = record.systemFingerprint;
       const status = fingerprint
-        ? `${ctx.ui.theme.fg("muted", engine.label)} ${ctx.ui.theme.fg("dim", fingerprint)}`
+        ? `${ctx.ui.theme.fg("muted", engine.label)} (${ctx.ui.theme.fg("dim", fingerprint)})`
         : ctx.ui.theme.fg("muted", engine.label);
       if (status !== lastEngineStatus) {
         lastEngineStatus = status;
