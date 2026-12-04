@@ -13,6 +13,7 @@ A collection of [pi](https://github.com/earendil-works/pi) extensions.
 | [tokens-per-second](#tokens-per-second) | Shows a live token generation speed (`⚡ 34.2 tok/s`) in the status bar for the running turn, measured locally from the stream — no provider stats needed |
 | [screenshot](#screenshot) | `screenshot`/`list_windows` tools (and `/screenshot` command) that capture the desktop or a specific window and show the image to the agent (Windows, Linux planned) |
 | [vision](#vision) | `analyze_image` tool that answers questions about image files with a vision model, keeping images out of the conversation so request bodies stay small |
+| [tensorfold](#tensorfold) | Request-body guard for TensorFold's hard 32 MiB limit: omits the oldest images from the outgoing request (the transcript keeps them) so image-heavy sessions don't get rejected |
 | [headless-browser skill](#headless-browser-skill) | Skill with scripts to run headless Chrome/Edge via puppeteer-core — page screenshots, JS evaluation, and scripted UI interactions without downloading a browser |
 | [terminal-app-testing skill](#terminal-app-testing-skill) | Skill for driving terminal apps (PowerShell/cmd/WSL/TUI) with keystrokes and screenshots, plus pi-specific testing: RPC command driving and a pi-tui component render harness |
 
@@ -355,15 +356,11 @@ The mode is resolved before anything is recorded and persisted everywhere: the w
 
 Selecting `tool` requires the vision extension to be loaded (the `analyze_image` tool registered); otherwise the command refuses to start. The toolset change and the native-image block are session-scoped, exactly like `/vision on|off`, so they stay in effect after the run (and are restored when a benchmark session is resumed); a later `--vision-embedded` run or `/reload` restores native image input. A `--all` run only blocks native images when `tool` was requested explicitly — without a flag it leaves the session's own behavior alone.
 
-### Request-body guard (TensorFold 32 MiB limit)
+### Request-body guard
 
-Images are re-sent with every request, and pi counts each image as ~1200 tokens regardless of its byte size, so the context-window based auto-compaction never reacts to image bytes. TensorFold rejects request bodies over 32 MiB (`request body exceeds the 32 MiB limit`), which an image-heavy `--vision-embedded` run can hit mid-task.
+An image-heavy `--vision-embedded` run can outgrow the request-body limit of the engine it runs on — TensorFold rejects bodies over 32 MiB (`request body exceeds the 32 MiB limit`), which pi's token-based auto-compaction cannot see (each image counts as ~1200 tokens regardless of its byte size).
 
-The extension reads the llama-swap usage records to learn which engine serves the current model. When that engine is TensorFold, it estimates the request body size before every request (base64 image bytes dominate) and omits the **oldest images** from the request until the body fits a 28 MiB budget (4 MiB headroom for the prompt, tool declarations and JSON overhead). This is non-destructive: the session transcript, `session-*.jsonl` and `report.html` keep every image — only the outgoing request is trimmed. Each omitted image is replaced by a short placeholder telling the model to re-read the file if it needs it.
-
-The omitted set is **sticky**, which keeps the provider's prompt cache useful. A cutoff timestamp is remembered and every image at or before it stays omitted on later requests; new images are only appended after the cutoff, so the request prefix does not change between requests. The cutoff advances in batches (hysteresis): when the body crosses the 28 MiB high watermark it is dropped to about half the budget (the low watermark), then left alone until new images grow it past 28 MiB again. A cache-invalidating change therefore happens once per batch of new images instead of once per image.
-
-If a request is still rejected (`400 … request body exceeds`, or `413`), the budget shrinks to 12 MiB and the next request advances the cutoff further (down to ~6 MiB), so the retry fits with a wide margin; the session keeps the smaller budget. A benchmark run is also retried once automatically after such a rejection (the model is asked to continue from where it left off). The number of omitted images and prune steps is recorded in `summary.md` (a `Request-body guard` line) and as a **Request body guard** card in `report.html`. The guard also applies outside benchmark runs whenever the selected model is served by TensorFold; the user is notified once per session when pruning first happens.
+That guard is its own extension, [tensorfold](#tensorfold): it detects the engine, trims the oldest images out of the outgoing request, and persists one guard event per prune step / rejected body into the session. Benchmark consumes that published record rather than implementing anything itself — the per-run numbers land in `summary.md` (a **Request-body guard (tensorfold)** line) and as a **Request body guard** card in `report.html`, and a run that ends on a rejected body is retried once with the guard's recovery prompt (`run retried 1 time(s) after a rejected body`). Nothing here knows how the trimming works or which engine needs it.
 
 To benchmark several models, select each model (`Ctrl+P` / `/model`) and run `/benchmark` with the same requirement — then compare the `final/` folders of the per-model directories.
 
@@ -463,7 +460,7 @@ Answers questions about image files with a vision model while keeping the image 
 
 Every image that reaches the session (a screenshot tool result, `read` on a PNG, a browser automation capture) is embedded in the transcript and re-sent with every subsequent request. In long sessions — benchmarks that verify rendered pages, browser-driven testing — request bodies can grow past engine limits (TensorFold rejects bodies over 32 MB, and the limit is not configurable).
 
-`analyze_image` breaks that coupling: the model passes a file path and a question, the tool runs a **separate, one-off model call** with the image, and only the text answer enters the conversation. The image never touches the transcript. For models that must use their own image modality, the benchmark extension's [request-body guard](#request-body-guard-tensorfold-32-mib-limit) trims the oldest images from the outgoing request automatically when TensorFold is the engine.
+`analyze_image` breaks that coupling: the model passes a file path and a question, the tool runs a **separate, one-off model call** with the image, and only the text answer enters the conversation. The image never touches the transcript. For models that must use their own image modality, the [tensorfold](#tensorfold) extension's request-body guard trims the oldest images from the outgoing request automatically when TensorFold is the engine.
 
 ### Features
 
@@ -514,6 +511,43 @@ Compare final/before.png and final/after.png with analyze_image — what changed
 - The model cannot refer back to the image in later turns — each check is a fresh call, so ask focused questions (answers are text, so they compact well)
 - Each call costs tokens on the analysis model (reported in the tool result usage)
 
+## tensorfold
+
+Keeps outgoing requests under TensorFold's hard **32 MiB request-body limit** (enforced by the engine, not configurable). Images are re-sent with every request and pi counts each image as ~1200 tokens regardless of its byte size, so context-window based auto-compaction never reacts to image bytes — an image-heavy session can therefore die mid-task on `400 … request body exceeds the 32 MiB limit` with no way out. This extension guards the request in **bytes** instead of tokens.
+
+- **Only where it is needed.** It reads the llama-swap usage records to learn which engine serves the current model and stays completely inert for every other engine. An actual rejection (`400 … request body exceeds`, or `413`) also proves the limit and turns the guard on for that engine.
+- **Non-destructive pruning.** Before each request it estimates the body size (base64 image bytes dominate) and omits the **oldest images** until the body fits the budget — 28 MiB, i.e. 32 MiB minus 4 MiB headroom for the system prompt, tool declarations and JSON overhead. The transcript, `session-*.jsonl` and `report.html` keep every image; only the outgoing request is trimmed, and each omitted image leaves behind a placeholder telling the model to re-read the file if it needs it.
+- **Sticky, cache-friendly cutoff.** Every image at or before a remembered timestamp stays omitted, so the request prefix does not change while new images are appended. The cutoff advances in batches (hysteresis): crossing the 28 MiB high watermark drops the body to about half the budget (the low watermark), then nothing changes until new images push it past the high watermark again — one prompt-cache-invalidating change per batch of images instead of one per image.
+- **Recovery.** After a rejection the budget shrinks to 12 MiB, so the next request's cutoff advance drops enough images to fit with a wide margin (the session keeps the smaller budget), and the rejection is published on pi's event bus for other extensions to react to — the [benchmark](#benchmark) extension uses it to retry a run once, asking the model to continue from where it left off.
+- **Observable.** Each prune step and each rejection is persisted as a session entry (one compact transcript line, expandable for engine and budget), the user is notified once per session when pruning first happens, and `/tensorfold status` reports engine, budget and session totals.
+
+### Usage
+
+```
+/tensorfold               # status: engine, budget, images omitted this session
+/tensorfold on|off|toggle # enable/disable for this session
+/tensorfold reset         # forget the sticky cutoff and restart the guard
+```
+
+### Settings
+
+```json
+{ "tensorfold": { "bodyGuard": false } }
+```
+
+The guard is **on by default**. The setting (or `/tensorfold off`, which is session-scoped and restored by `/reload`) keeps it from ever trimming requests or reacting to rejections — handy when you want to see the server's own answer about an oversized body.
+
+### Code layout
+
+| File | Responsibility |
+| --- | --- |
+| `guard.ts` | pure byte estimation and sticky-cutoff pruning — no pi runtime, no UI |
+| `engine.ts` | which engine is behind the current model (from the llama-swap usage records) |
+| `contract.ts` | the public surface for other extensions: persisted guard events (`summarizeGuardEvents`) and the rejection signal on pi's event bus (`onBodyLimitRejected`) |
+| `index.ts` | the handlers wiring the two to pi, plus `/tensorfold` and the transcript entries |
+
+Other extensions never import the guard itself: [benchmark](#benchmark) reads the persisted events for its per-run numbers and subscribes to rejections to retry a run once. Both sides are covered by `tests/tensorfold-guard.test.mjs`, which drives the two extensions against a mock `ExtensionAPI` (`npm test`).
+
 ## headless-browser skill
 
 A [skill](https://github.com/earendil-works/pi/blob/main/docs/skills.md) (in `skills/headless-browser/`) that lets the agent drive headless Chrome/Edge via `puppeteer-core` — no browser download, auto-detects an installed Chrome → Edge → chromium (override with `CHROME_PATH`).
@@ -563,6 +597,10 @@ pi -e ./extensions/context-size.ts
 pi -e ./extensions/tokens-per-second.ts
 pi -e ./extensions/screenshot
 pi -e ./extensions/vision
+pi -e ./extensions/tensorfold
+
+# Run the tests (tensorfold guard + benchmark integration, mock ExtensionAPI)
+npm test
 ```
 
 ## License

@@ -54,24 +54,14 @@
  * working directory name (`-vision-embedded` / `-vision-tool`) and recorded in
  * task.md / summary.md / the run marker; it is shown in the footer and report.
  *
- * Request-body guard: images are re-sent with every request, and pi's token
- * accounting counts each image as ~1200 tokens regardless of its byte size, so
- * the context-window based auto-compaction never reacts to image bytes. When
- * the llama-swap engine serving the current model is TensorFold (32 MiB hard
- * request-body limit, not configurable), the extension estimates the body size
- * before each request and omits the oldest images from the request until it
- * fits a 28 MiB budget. The transcript is untouched (images stay in the session
- * file / report).
- *
- * The omitted set is sticky: a cutoff timestamp is remembered, so images stay
- * omitted across requests and only the newest images are appended after it -
- * the request prefix stays stable for the provider's prompt cache. The cutoff
- * advances in batches (drop to a low watermark when the high watermark is
- * crossed), so a cache-invalidating change happens once per batch of new
- * images, not once per image. A rejected body (400/413) is detected too: the
- * budget shrinks, the next request omits more images, and a benchmark run is
- * retried once automatically. Omitted-image counts are recorded in summary.md
- * and report.html.
+ * Request-body guard: implemented by the tensorfold extension (../tensorfold),
+ * not here. When the model is served by TensorFold, that extension omits the
+ * oldest images from the outgoing request so it stays under the engine's hard
+ * 32 MiB body limit, without touching the transcript. This extension only
+ * consumes what the guard publishes into the session: the per-run omitted-image
+ * counts come from the guard's persisted events (../tensorfold/contract) and
+ * land in summary.md / report.html, and a run that ended on a rejected body is
+ * retried once using the guard's recovery prompt.
  *
  * Usage:
  *   /benchmark build a python CLI that converts csv to json
@@ -99,17 +89,7 @@ import {
 	plainPaint,
 } from "../llama-swap/stats";
 import { generateReport } from "./report";
-import {
-	BODY_GUARD_RETRY_BUDGET_BYTES,
-	BODY_LIMIT_ERROR_RE,
-	BODY_LIMIT_RECOVERY_PROMPT,
-	type BodyGuardState,
-	createBodyGuardState,
-	detectEngine,
-	pruneImagesForBudget,
-	resetBodyGuardState,
-	runEndedWithBodyLimitError,
-} from "./body-guard";
+import { onBodyLimitRejected, summarizeGuardEvents } from "../tensorfold/contract";
 
 const BENCHMARKS_DIR = "benchmarks";
 
@@ -122,12 +102,12 @@ interface PendingRun {
 	removedTools: string[];
 	nativeImagesBlocked: boolean;
 	startedAt: Date;
-	/** Unique images omitted from requests by the request-body guard during this run. */
-	prunedImages: number;
-	/** Batch prune steps (cutoff advances) during this run. */
-	pruneEvents: number;
 	/** Body-limit rejections recovered by retrying the run once. */
 	bodyLimitRecoveries: number;
+	/** When the tensorfold guard reported a rejected request body during this run. */
+	bodyLimitRejectedAt?: number;
+	/** Prompt the guard suggests sending to continue after a rejected body. */
+	bodyLimitRecoveryPrompt?: string;
 }
 
 /** Durable marker persisted into the session via pi.appendEntry(). */
@@ -149,9 +129,9 @@ interface BenchmarkRunData {
 	removedTools?: string[];
 	/** True when native image input was blocked so the model behaves like a text-only model (vision=tool). */
 	nativeImagesBlocked?: boolean;
-	/** Unique images the request-body guard omitted from requests during the run (they stay in the transcript). */
+	/** Images the tensorfold request-body guard omitted from requests during the run (they stay in the transcript). */
 	prunedImages?: number;
-	/** Batch prune steps (cutoff advances) during the run. */
+	/** Batch prune steps (guard cutoff advances) during the run. */
 	pruneEvents?: number;
 	/** Body-limit rejections recovered by retrying the run once. */
 	bodyLimitRecoveries?: number;
@@ -196,25 +176,18 @@ const IMAGE_OMITTED =
 	"[image omitted - this session cannot view images directly. Use analyze_image with the file path to ask a question about it.]";
 
 // ---------------------------------------------------------------------------
-// Request-body guard (TensorFold rejects request bodies over 32 MiB)
+// Request-body guard - lives in the tensorfold extension (../tensorfold)
 // ---------------------------------------------------------------------------
 
 /**
- * TensorFold enforces a hard 32 MiB request-body limit (not configurable).
- * Images are re-sent with every request and pi's token accounting counts each
- * image as ~1200 tokens regardless of its byte size, so context-window based
- * auto-compaction never reacts to them. The guard (./body-guard) works on bytes
- * instead: before a request goes out it omits the oldest images from the
- * request until the estimated body fits the budget. This is non-destructive -
- * the session transcript (and the benchmark report) keeps every image. The
- * omitted set is sticky (remembered cutoff), so the request prefix stays stable
- * for the provider's prompt cache.
- *
- * The state below is session-scoped: `engine` is the engine that served the
- * most recent request for the current model, and the guard only kicks in for
- * tensorfold.
+ * The guard itself is a separate extension: it detects the engine, trims the
+ * oldest images out of outgoing requests, and persists one guard event per
+ * prune step / rejected body into the session. A benchmark run only consumes
+ * that published record - `summarizeGuardEvents()` yields the per-run numbers
+ * for summary.md / report.html, and `onBodyLimitRejected()` reports a rejected
+ * body so the run can be retried once (see agent_settled). Nothing here knows
+ * how the trimming works, or which engine needs it.
  */
-const bodyGuard: BodyGuardState = createBodyGuardState();
 
 const VISION_TOOL_VALUES = new Set(["tool", "on", "true", "yes", "enabled", "enable", "analyze"]);
 const VISION_EMBEDDED_VALUES = new Set(["embedded", "off", "false", "no", "disabled", "disable", "native", "model", "builtin", "built-in"]);
@@ -409,79 +382,20 @@ export default function (pi: ExtensionAPI) {
 		return changed ? { messages } : undefined;
 	});
 
-	// Request-body guard: images are re-sent with every request and pi's token
-	// estimate counts each image as ~1200 tokens regardless of its byte size, so
-	// context-based auto-compaction never reacts to image bytes. TensorFold
-	// rejects request bodies over 32 MiB, so omit the oldest images from the
-	// request (never from the transcript) until the estimated body fits. The
-	// omitted set is sticky (remembered cutoff) so the request prefix stays
-	// stable for the provider's prompt cache; the cutoff only advances in
-	// batches when the body crosses the high watermark again.
-	pi.on("context", async (event, ctx) => {
-		if (blockNativeImages) return; // vision=tool runs already strip every image
-		if (!ctx.model?.input?.includes("image")) return; // images are not sent anyway
-		const detected = detectEngine(ctx.sessionManager.getEntries(), ctx.model?.id);
-		// Keep a previously forced engine when detection has nothing to go on
-		// (a body-limit rejection proves the limit even without usage records).
-		if (detected) bodyGuard.engine = detected;
-		if (bodyGuard.engine !== "tensorfold") return;
-
-		const pruned = pruneImagesForBudget(event.messages, bodyGuard.budgetBytes, bodyGuard.pruneBeforeMs);
-		if (!pruned) return;
-
-		// Remember the cutoff so the same images stay omitted on later requests.
-		bodyGuard.pruneBeforeMs = pruned.pruneBeforeMs;
-		if (pruned.newlyDropped > 0) {
-			bodyGuard.prunedImages += pruned.newlyDropped;
-			bodyGuard.pruneEvents += 1;
-			if (pendingRun) {
-				pendingRun.prunedImages += pruned.newlyDropped;
-				pendingRun.pruneEvents += 1;
-			}
-			if (!bodyGuard.notified) {
-				bodyGuard.notified = true;
-				ctx.ui.notify(
-					`TensorFold request-body guard: ${pruned.dropped} older image(s) omitted from requests to stay under the 32 MiB limit (they remain in the transcript; the omitted set stays fixed until the body grows again).`,
-					"warning",
-				);
-			}
-		}
-		return { messages: pruned.messages };
-	});
-
-	// A body-limit rejection (TensorFold returns 400, pi does not retry it) ends
-	// the run. Shrink the budget so the next request's cutoff advance omits
-	// enough images to fit, and let agent_settled retry a benchmark run once
-	// (see below).
-	pi.on("message_end", async (event) => {
-		const message = event.message;
-		if (message.role !== "assistant" || message.stopReason !== "error") return;
-		if (!message.errorMessage || !BODY_LIMIT_ERROR_RE.test(message.errorMessage)) return;
-		// The rejection proves this engine enforces the limit, even when the
-		// usage records do not reveal the engine yet. Shrink the budget; the
-		// next request's cutoff advance omits enough images to fit it.
-		bodyGuard.engine = "tensorfold";
-		bodyGuard.budgetBytes = Math.min(bodyGuard.budgetBytes, BODY_GUARD_RETRY_BUDGET_BYTES);
-	});
-
-	// A 413 is also a body-limit rejection (some gateways use it instead of 400).
-	pi.on("after_provider_response", async (event) => {
-		if (event.status !== 413) return;
-		bodyGuard.engine = "tensorfold";
-		bodyGuard.budgetBytes = Math.min(bodyGuard.budgetBytes, BODY_GUARD_RETRY_BUDGET_BYTES);
-	});
-
-	// A different model may be served by a different engine; re-detect on the
-	// next request instead of keeping the previous model's engine.
-	pi.on("model_select", async () => {
-		bodyGuard.engine = undefined;
+	// The tensorfold guard publishes a rejection when the server refuses a body
+	// as too large - by then it has already shrunk its budget and dropped more
+	// images from the request. Remember it so agent_settled can retry the run
+	// once with the guard's recovery prompt.
+	onBodyLimitRejected(pi, (event) => {
+		if (!pendingRun) return;
+		pendingRun.bodyLimitRejectedAt = event.at;
+		pendingRun.bodyLimitRecoveryPrompt = event.prompt;
 	});
 
 	// Restore the footer marker (and the skill/image restrictions) when a
 	// benchmark session is resumed/reloaded. The tool loadout itself is restored
 	// by pi from the session transcript.
 	pi.on("session_start", async (_event, ctx) => {
-		resetBodyGuardState(bodyGuard);
 		let last: BenchmarkRunData | undefined;
 		for (const entry of ctx.sessionManager.getEntries()) {
 			if (entry.type === "custom" && entry.customType === RUN_ENTRY_TYPE) {
@@ -499,18 +413,40 @@ export default function (pi: ExtensionAPI) {
 		const run = pendingRun;
 		if (!run) return;
 
-		// TensorFold's 32 MiB body limit surfaces as a 400, which pi does not
-		// retry. The guard already shrank the budget, so retry the benchmark run
-		// once with more images omitted from the request.
-		if (!event.aborted && run.bodyLimitRecoveries === 0 && runEndedWithBodyLimitError(ctx, run.startedAt)) {
+		// Only usage records captured after the run started, so earlier runs
+		// sharing this session don't leak into this summary.
+		const startMs = run.startedAt.getTime() - 5000;
+		const entries = ctx.sessionManager.getEntries();
+
+		// Final outcome from the last assistant message of this run.
+		// agent_settled fires only after retries/continuations are done and
+		// carries no messages, so read the persisted session entries instead.
+		let outcome = "completed";
+		for (let i = entries.length - 1; i >= 0; i--) {
+			const e = entries[i];
+			if (e.type !== "message" || e.message.role !== "assistant") continue;
+			const at = Date.parse(e.timestamp);
+			if (Number.isFinite(at) && at < startMs) break; // from a previous run
+			if (e.message.stopReason === "aborted") outcome = "aborted";
+			else if (e.message.stopReason === "error") outcome = `error${e.message.errorMessage ? `: ${e.message.errorMessage}` : ""}`;
+			break;
+		}
+		if (event.aborted && outcome === "completed") outcome = "aborted";
+
+		// A request body the server rejected ends the run (TensorFold answers
+		// 400, which pi does not retry). The tensorfold guard has already shrunk
+		// its budget, so the next request fits with more images omitted - let the
+		// model continue once, using the prompt the guard published.
+		if (!event.aborted && run.bodyLimitRecoveries === 0 && run.bodyLimitRejectedAt && outcome.startsWith("error")) {
 			run.bodyLimitRecoveries += 1;
-			bodyGuard.engine = "tensorfold";
-			bodyGuard.budgetBytes = Math.min(bodyGuard.budgetBytes, BODY_GUARD_RETRY_BUDGET_BYTES);
+			const prompt = run.bodyLimitRecoveryPrompt ?? "Continue the task from where you left off.";
+			run.bodyLimitRejectedAt = undefined;
+			run.bodyLimitRecoveryPrompt = undefined;
 			ctx.ui.notify(
 				"TensorFold rejected the request body as too large. Images were dropped from the request and the run is retried once.",
 				"warning",
 			);
-			pi.sendUserMessage(BODY_LIMIT_RECOVERY_PROMPT);
+			pi.sendUserMessage(prompt);
 			return;
 		}
 
@@ -518,30 +454,12 @@ export default function (pi: ExtensionAPI) {
 
 		try {
 			const endedAt = new Date();
-
-			// Only usage records captured after the run started, so earlier runs
-			// sharing this session don't leak into this summary.
-			const startMs = run.startedAt.getTime() - 5000;
-			const entries = ctx.sessionManager.getEntries();
 			const records = collectUsageRecords(entries).filter(
 				(e) => (Number.isFinite(e.ts) ? e.ts : e.record.capturedAt) >= startMs,
 			);
 			const toolStats = collectToolStats(entries, startMs);
-
-			// Final outcome from the last assistant message of this run.
-			// agent_settled fires only after retries/continuations are done and
-			// carries no messages, so read the persisted session entries instead.
-			let outcome = "completed";
-			for (let i = entries.length - 1; i >= 0; i--) {
-				const e = entries[i];
-				if (e.type !== "message" || e.message.role !== "assistant") continue;
-				const at = Date.parse(e.timestamp);
-				if (Number.isFinite(at) && at < startMs) break; // from a previous run
-				if (e.message.stopReason === "aborted") outcome = "aborted";
-				else if (e.message.stopReason === "error") outcome = `error${e.message.errorMessage ? `: ${e.message.errorMessage}` : ""}`;
-				break;
-			}
-			if (event.aborted && outcome === "completed") outcome = "aborted";
+			// Guard activity of this run, from the tensorfold extension's events.
+			const guardStats = summarizeGuardEvents(entries, startMs);
 
 			const lines = [
 				"# Benchmark Execution Summary",
@@ -559,11 +477,11 @@ export default function (pi: ExtensionAPI) {
 				`- **Ended:** ${endedAt.toISOString()}`,
 				`- **Duration:** ${formatDuration(endedAt.getTime() - run.startedAt.getTime())}`,
 				`- **Outcome:** ${outcome}`,
-				...(run.prunedImages > 0
+				...(guardStats.prunedImages > 0 || guardStats.rejections > 0
 					? [
-							`- **Request-body guard:** ${run.prunedImages} image(s) omitted from requests in ${run.pruneEvents} prune step(s) to stay under TensorFold's 32 MiB limit${
-								run.bodyLimitRecoveries > 0 ? ` (${run.bodyLimitRecoveries} retry after a rejected body)` : ""
-							}`,
+							`- **Request-body guard (tensorfold):** ${guardStats.prunedImages} image(s) omitted from requests in ${guardStats.pruneEvents} prune step(s) to stay under TensorFold's 32 MiB limit${
+								guardStats.rejections > 0 ? `, ${guardStats.rejections} body(ies) rejected by the server` : ""
+							}${run.bodyLimitRecoveries > 0 ? `; run retried ${run.bodyLimitRecoveries} time(s) after a rejected body` : ""}`,
 						]
 					: []),
 				`- **Working directory:** ${run.workDir}`,
@@ -596,8 +514,8 @@ export default function (pi: ExtensionAPI) {
 				profile: run.profile,
 				removedTools: run.removedTools,
 				nativeImagesBlocked: run.nativeImagesBlocked,
-				prunedImages: run.prunedImages,
-				pruneEvents: run.pruneEvents,
+				prunedImages: guardStats.prunedImages,
+				pruneEvents: guardStats.pruneEvents,
 				bodyLimitRecoveries: run.bodyLimitRecoveries,
 				startedAt: run.startedAt.toISOString(),
 				endedAt: endedAt.toISOString(),
@@ -971,8 +889,6 @@ ${requirement}
 				removedTools,
 				nativeImagesBlocked: blockNativeImages,
 				startedAt: now,
-				prunedImages: 0,
-				pruneEvents: 0,
 				bodyLimitRecoveries: 0,
 			};
 			pi.sendUserMessage(taskContent);

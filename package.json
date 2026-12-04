@@ -16,13 +16,15 @@
     "vision",
     "analyze-image",
     "image-analysis",
+    "tensorfold",
+    "request-body-limit",
     "headless-browser",
     "puppeteer",
     "browser-automation"
   ],
   "description": "A collection of pi extensions: llama-swap LLM provider, screenshot/vision tools, and more",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "test": "node --import ./tests/register.mjs tests/tensorfold-guard.test.mjs"
   },
   "repository": {
     "type": "git",

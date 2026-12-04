@@ -1,5 +1,5 @@
 /**
- * Request-body guard for engines with a hard request-body limit.
+ * Pure request-body guard logic for engines with a hard request-body limit.
  *
  * TensorFold rejects request bodies above 32 MiB (not configurable). Images
  * are re-sent with every request, and pi's token accounting counts each image
@@ -15,17 +15,16 @@
  * request prefix does not change between requests. The cutoff is advanced in
  * batches (hysteresis): when the body crosses the high watermark it is dropped
  * down to a low watermark, then left alone until the body grows past the high
- * watermark again. That makes a cache-invalidating change happen once per
- * batch of new images instead of once per image.
+ * watermark again. That makes a cache-invalidating change happen once per batch
+ * of new images instead of once per image.
  *
- * The handlers that use these helpers live in index.ts; the pure helpers live
- * here so they can be tested in isolation.
+ * Nothing in this file touches the extension runtime: no handlers, no session
+ * writes, no UI. The handlers live in ./index.ts and everything other
+ * extensions may consume lives in ./contract.ts, so the math here stays
+ * self-contained (and testable) on its own.
  */
 
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import type { ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
-import { pickEngine } from "../llama-swap/engines";
-import { collectUsageRecords } from "../llama-swap/stats";
 
 /** TensorFold's hard request-body limit. */
 export const TENSORFOLD_BODY_LIMIT_BYTES = 32 * 1024 * 1024;
@@ -47,7 +46,7 @@ export const BODY_LIMIT_ERROR_RE =
 export const BODY_GUARD_PLACEHOLDER =
 	"[image omitted from this request to keep it under the server's request-body limit - the image is still in the session transcript. Read the file again if you need to inspect it.]";
 
-/** Sent to the model after a benchmark run ended on a body-limit rejection. */
+/** Sent to the model after a run ended on a body-limit rejection. */
 export const BODY_LIMIT_RECOVERY_PROMPT =
 	"The previous request was rejected because the request body exceeded the server's 32 MiB limit. " +
 	"Images have been dropped from the request context to fit the limit (they remain in the transcript). " +
@@ -71,6 +70,8 @@ export interface BodyGuardState {
 	prunedImages: number;
 	/** How many times the cutoff advanced (batch prune steps). */
 	pruneEvents: number;
+	/** Requests the server rejected for body size (400/413). */
+	rejections: number;
 }
 
 export function createBodyGuardState(): BodyGuardState {
@@ -81,6 +82,7 @@ export function createBodyGuardState(): BodyGuardState {
 		notified: false,
 		prunedImages: 0,
 		pruneEvents: 0,
+		rejections: 0,
 	};
 }
 
@@ -91,6 +93,7 @@ export function resetBodyGuardState(state: BodyGuardState): void {
 	state.notified = false;
 	state.prunedImages = 0;
 	state.pruneEvents = 0;
+	state.rejections = 0;
 }
 
 /** Minimal view of a message content block (only the fields the guard needs). */
@@ -241,44 +244,4 @@ export function pruneImagesForBudget(
 		out[ref.messageIndex] = { ...(out[ref.messageIndex] as object), content } as unknown as AgentMessage;
 	}
 	return { messages: out, dropped, newlyDropped, pruneBeforeMs: cutoff };
-}
-
-/**
- * Engine that served the most recent request for `modelId`, from the
- * llama-swap usage records persisted in the session. Records for other models
- * on the same server are skipped (a server can front several engines).
- */
-export function detectEngine(entries: SessionEntry[], modelId: string | undefined): string | undefined {
-	const records = collectUsageRecords(entries);
-	// Records whose response carried no model name still describe this server;
-	// keep the newest one as a fallback when no record matches the model.
-	let unknownModelEngine: string | undefined;
-	for (let i = records.length - 1; i >= 0; i--) {
-		const record = records[i].record;
-		const engine = pickEngine(record);
-		if (!engine) continue;
-		const served = record.model;
-		if (!served) {
-			unknownModelEngine ??= engine.id;
-			continue;
-		}
-		if (!modelId || served === modelId || served.startsWith(modelId) || modelId.startsWith(served)) {
-			return engine.id;
-		}
-	}
-	return unknownModelEngine;
-}
-
-/** Did the run's last assistant message fail because the request body was too large? */
-export function runEndedWithBodyLimitError(ctx: ExtensionContext, startedAt: Date): boolean {
-	const startMs = startedAt.getTime() - 5000;
-	const entries = ctx.sessionManager.getEntries();
-	for (let i = entries.length - 1; i >= 0; i--) {
-		const entry = entries[i];
-		if (entry.type !== "message" || entry.message.role !== "assistant") continue;
-		const at = Date.parse(entry.timestamp);
-		if (Number.isFinite(at) && at < startMs) return false; // from a previous run
-		return entry.message.stopReason === "error" && BODY_LIMIT_ERROR_RE.test(entry.message.errorMessage ?? "");
-	}
-	return false;
 }
