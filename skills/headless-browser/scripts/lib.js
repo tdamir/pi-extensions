@@ -14,11 +14,13 @@
 //      HB_NO_WINHANDOFF=1 (then a cross-world launch fails fast with an
 //      actionable message instead of hanging).
 //
-// Exports: launch, watchErrors, doctor, formatError, formatEnv, findChrome,
-//          findBrowser, findWindowsNode, isWsl, isWindowsExe, describeEnv,
-//          fileUrl, nativePath, windowsPath, posixToWindows, windowsToPosix,
-//          isUncPath, looksLikePathToken, handoffToWindows, childOverrides,
-//          outPath, displayPath, isNullOut
+// Exports: launch, openBrowser, watchErrors, doctor, formatError, formatEnv,
+//          findChrome, findBrowser, findWindowsNode, isWsl, isWindowsExe,
+//          describeEnv, fileUrl, nativePath, windowsPath, posixToWindows,
+//          windowsToPosix, isUncPath, looksLikePathToken, handoffToWindows,
+//          childOverrides, outPath, displayPath, isNullOut, normalizeOutPath,
+//          evaluateUser, wrapUserExpr, settleFrames, analyzePixels, looksBlank,
+//          seedStorage, parseSeed, SERVER_PORT_FILE, puppeteer (lazy)
 'use strict';
 
 const path = require('path');
@@ -614,17 +616,196 @@ async function launch(opts = {}) {
 }
 
 // Collect console errors / page errors / failed requests.
-function watchErrors(page, bag) {
-  const seen = new Set();
-  const push = line => {
-    if (bag.length >= 50 || seen.has(line)) return;
-    seen.add(line);
-    bag.push(line);
+// opts.console:true also captures non-error console output (log/info/warn/debug)
+// into opts.info (an array you can print) — it never affects the error/exit status.
+function watchErrors(page, bag, opts = {}) {
+  const cap = opts.console ? 200 : 50;
+  const info = opts.info || null;
+  const seen = new Set(), seenInfo = new Set();
+  const push = (line, to, set, limit) => {
+    if (to.length >= limit || set.has(line)) return;
+    set.add(line);
+    to.push(line);
   };
-  page.on('pageerror', e => push('PAGEERROR: ' + e.message));
-  page.on('console', m => { if (m.type() === 'error') push('CONSOLE: ' + String(m.text()).slice(0, 300)); });
-  page.on('requestfailed', r => push('REQFAIL: ' + String(r.url()).slice(0, 120) + ' ' + ((r.failure() || {}).errorText || '')));
+  page.on('pageerror', e => push('PAGEERROR: ' + e.message, bag, seen, cap));
+  page.on('console', m => {
+    if (m.type() === 'error') push('CONSOLE: ' + String(m.text()).slice(0, 300), bag, seen, cap);
+    else if (opts.console && info) push('[' + m.type() + '] ' + String(m.text()).slice(0, 300), info, seenInfo, 200);
+  });
+  page.on('requestfailed', r => push('REQFAIL: ' + String(r.url()).slice(0, 120) + ' ' + ((r.failure() || {}).errorText || ''), bag, seen, cap));
   return bag;
+}
+
+// ---------------------------------------------------------------------------
+// Browser reuse: --connect / serve daemon
+// ---------------------------------------------------------------------------
+
+/** Port file written by serve.js (same-world discovery for --connect auto). */
+function SERVER_PORT_FILE() { return path.join(os.tmpdir(), 'hb-server.json'); }
+
+/**
+ * Get a browser: launch() by default, or attach to a running one
+ * (opts.connect = 'auto' | 'host:port' | 'http://host:port'). With a connected
+ * browser, close() only disconnects — the shared browser keeps running.
+ */
+async function openBrowser(opts = {}) {
+  if (!opts.connect) return launch(opts);
+  const puppeteer = require('puppeteer-core');
+  let url = String(opts.connect);
+  if (url === 'auto' || url === 'true') {
+    const f = SERVER_PORT_FILE();
+    let info = null;
+    try { info = JSON.parse(fs.readFileSync(f, 'utf8')); } catch (e) {}
+    if (!info || !info.browserURL) {
+      throw new Error('--connect auto: no hb serve daemon found (' + f + '). Start one: node "<skill-dir>/scripts/serve.js" --port <N>, or pass --connect http://127.0.0.1:<port>');
+    }
+    url = info.browserURL;
+  }
+  if (!/^https?:\/\//i.test(url)) url = 'http://' + url;
+  let browser;
+  try {
+    browser = await puppeteer.connect({ browserURL: url, defaultViewport: null });
+  } catch (e) {
+    const err = new Error('cannot connect to a running browser at ' + url +
+      ' — is "serve.js" (or Chrome with --remote-debugging-port) running on this machine? Under WSL, a Windows-side browser must be reached from node.exe (the handoff does this automatically for the skill scripts). cause: ' + (e && e.message || e));
+    err.cause = e;
+    throw err;
+  }
+  browser.close = async () => { try { browser.disconnect(); } catch (e) {} };   // never kill the shared browser
+  browser.hbInfo = { connected: url };
+  return browser;
+}
+
+// ---------------------------------------------------------------------------
+// User-provided JavaScript (eval.js --js, interact.js eval / waitForFunction)
+// ---------------------------------------------------------------------------
+
+const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+
+/**
+ * Wrap a user snippet so BOTH `expr` and `stmt; stmt; lastExpr` work —
+ * the old `return (${src})` wrapping died on any ';' (top reported error).
+ * Strategy: try as one expression; else try "head statements + return last
+ * expression"; else plain async function body (needs explicit `return`).
+ * Returns an async function *body* string.
+ */
+function wrapUserExpr(src) {
+  const s = String(src == null ? '' : src).trim();
+  try { new AsyncFunction('return (' + s + ');'); return 'return (' + s + ');'; } catch (e) {}
+  const noTail = s.replace(/;\s*$/, '');
+  const cut = noTail.lastIndexOf(';');
+  if (cut > -1) {
+    const head = noTail.slice(0, cut + 1), last = noTail.slice(cut + 1).trim();
+    if (last && !/^(return|throw|if|for|while|do|else|try|switch|function|class|const|let|var)\b/.test(last)) {
+      try { new AsyncFunction(head + '\nreturn (' + last + ');'); return head + '\nreturn (' + last + ');'; } catch (e) {}
+    }
+  }
+  try { new AsyncFunction(s); return s; } catch (e) {}
+  const err = new Error('cannot evaluate JS (not a valid expression or statement list): ' + s.slice(0, 120));
+  err.code = 'HB_BAD_EXPR';
+  throw err;
+}
+
+/** Evaluate a user snippet (expression or statement list) and return its value. */
+async function evaluateUser(page, src) {
+  return page.evaluate(`(async()=>{${wrapUserExpr(src)}})()`);
+}
+
+/** waitForFunction source for a user condition (expression or statement list). */
+function waitFnSource(src) { return `(async()=>{${wrapUserExpr(src)}})`; }
+
+/**
+ * Wait `frames` animation frames (so a freshly loaded/rAF-driven app has
+ * actually painted), bounded by timeoutMs so broken pages cannot hang.
+ */
+async function settleFrames(page, opts = {}) {
+  const frames = opts.frames || 2, timeoutMs = opts.timeoutMs || 3000;
+  try {
+    await Promise.race([
+      page.evaluate(n => new Promise(res => {
+        let i = 0;
+        const tick = () => (++i >= n ? res() : requestAnimationFrame(tick));
+        requestAnimationFrame(tick);
+      }), frames),
+      new Promise(r => setTimeout(r, timeoutMs)),
+    ]);
+  } catch (e) { /* rAF unavailable/broken: caller's timeouts still apply */ }
+}
+
+// ---------------------------------------------------------------------------
+// Screenshot quality check (no image deps: decode the PNG inside a blank page)
+// ---------------------------------------------------------------------------
+
+/** Statistics for a base64 PNG: unique color buckets + luma spread. */
+async function analyzePixels(browser, base64Png) {
+  const p = await browser.newPage();
+  try {
+    await p.goto('about:blank');
+    return await p.evaluate(async b64 => {
+      const img = new Image();
+      await new Promise((res, rej) => { img.onload = res; img.onerror = () => rej(new Error('png decode failed')); img.src = 'data:image/png;base64,' + b64; });
+      const w = Math.max(1, Math.min(64, img.width)), h = Math.max(1, Math.min(64, img.height));
+      const c = document.createElement('canvas'); c.width = w; c.height = h;
+      const g = c.getContext('2d'); g.drawImage(img, 0, 0, w, h);
+      const d = g.getImageData(0, 0, w, h).data;
+      const uniq = new Set(); let sum = 0, sq = 0, min = 255, max = 0; const n = d.length / 4;
+      for (let i = 0; i < d.length; i += 4) {
+        uniq.add(((d[i] >> 4) << 8) | ((d[i + 1] >> 4) << 4) | (d[i + 2] >> 4));
+        const l = 0.2126 * d[i] + 0.7152 * d[i + 1] + 0.0722 * d[i + 2];
+        sum += l; sq += l * l; if (l < min) min = l; if (l > max) max = l;
+      }
+      const mean = sum / n;
+      return { uniq: uniq.size, lumaMean: Math.round(mean), lumaStd: Math.round(Math.sqrt(Math.max(0, sq / n - mean * mean))), lumaRange: Math.round(max - min), width: img.width, height: img.height };
+    }, base64Png);
+  } finally { try { await p.close(); } catch (e) {} }
+}
+
+/** True when a screenshot has (almost) no visible content. */
+function looksBlank(stats) { return !!stats && stats.uniq <= 3 && stats.lumaRange <= 8; }
+
+// ---------------------------------------------------------------------------
+// localStorage pre-seeding
+// ---------------------------------------------------------------------------
+
+/** Parse a --seed value: JSON object, or `key=value;key2=value2`. */
+function parseSeed(v) {
+  if (!v) return null;
+  if (typeof v === 'object') return v;
+  try { const o = JSON.parse(v); if (o && typeof o === 'object') return o; } catch (e) {}
+  const o = {};
+  for (const kv of String(v).split(';')) {
+    const i = kv.indexOf('=');
+    if (i > 0) o[kv.slice(0, i).trim()] = kv.slice(i + 1).trim();
+  }
+  return Object.keys(o).length ? o : null;
+}
+
+/** Seed localStorage before any page script runs (set this up before goto). */
+async function seedStorage(page, seed) {
+  const obj = parseSeed(seed);
+  if (!obj) return false;
+  await page.evaluateOnNewDocument(o => {
+    try { for (const [k, v] of Object.entries(o)) localStorage.setItem(k, typeof v === 'string' ? v : JSON.stringify(v)); } catch (e) {}
+  }, obj);
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// Output path helpers
+// ---------------------------------------------------------------------------
+
+/**
+ * Fix the classic Windows pitfall: a Git-Bash style '/tmp/x.png' handed to
+ * native Windows node resolves against the *cwd drive* (D:\tmp\…). Map it to
+ * the real temp dir instead of silently writing somewhere surprising.
+ */
+function normalizeOutPath(p) {
+  if (isNullOut(p)) return p;
+  const s = String(p);
+  if (process.platform === 'win32' && /^\/(tmp|home)\//i.test(s)) {
+    return path.join(os.tmpdir(), path.posix.basename(s));
+  }
+  return s;
 }
 
 /** Screenshot destination: '/dev/null', 'NUL' and '-' mean "don't write a file". */
@@ -660,8 +841,14 @@ async function doctor(opts = {}) {
 }
 
 module.exports = {
-  launch, watchErrors, doctor, formatError, formatEnv,
+  launch, openBrowser, watchErrors, doctor, formatError, formatEnv,
   findChrome, findBrowser, findWindowsNode, describeEnv,
   fileUrl, nativePath, windowsPath, posixToWindows, windowsToPosix, looksLikePathToken,
   handoffToWindows, isWsl, isWindowsExe, outPath, displayPath, isNullOut, isUncPath, childOverrides,
+  normalizeOutPath, evaluateUser, wrapUserExpr, waitFnSource, settleFrames,
+  analyzePixels, looksBlank, seedStorage, parseSeed, SERVER_PORT_FILE,
 };
+
+// Custom scripts should never `require('puppeteer-core')` directly (it breaks
+// from arbitrary cwd and across the WSL handoff). Hand it out from here.
+Object.defineProperty(module.exports, 'puppeteer', { get: () => require('puppeteer-core') });
