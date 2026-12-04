@@ -7,19 +7,27 @@
 //   --wait <ms>          settle time after load (default 1000)
 //   --timeout <ms>       goto timeout (default 60000)
 //   --width N --height N
+//   --doctor             print environment/browser diagnostics + smoke test, then exit
 // Prints "RESULT: <json>" then collected page/console errors. Exit 1 on page errors.
-const path = require('path');
+// Under WSL with only a Windows browser available it reruns itself under node.exe.
 const fs = require('fs');
-const { launch, watchErrors } = require('./lib.js');
+const { launch, watchErrors, handoffToWindows, formatError, fileUrl, doctor } = require('./lib.js');
 
 function arg(name, def) {
   const i = process.argv.indexOf('--' + name);
   return i > -1 && process.argv[i + 1] && !process.argv[i + 1].startsWith('--') ? process.argv[i + 1] : def;
 }
+const has = name => process.argv.includes('--' + name);
+
+if (has('doctor')) { doctor().then(r => process.exit(r.ok ? 0 : 1)); return; }
+
 const target = process.argv[2];
-if (!target || target.startsWith('--')) { console.error('usage: eval.js <url|file> --js "expr" | --jsfile f.js [--waitfor expr] [--wait ms]'); process.exit(2); }
-const url = /^([a-z]+:)?\/\//i.test(target) || target.startsWith('data:') ? target
-  : 'file:///' + path.resolve(target).split(path.sep).join('/');
+if (!target || target.startsWith('--')) { console.error('usage: eval.js <url|file> --js "expr" | --jsfile f.js [--waitfor expr] [--wait ms] [--doctor]'); process.exit(2); }
+
+const handoff = handoffToWindows({ positional: [2], pathOptions: ['jsfile'] });
+if (handoff) { if (handoff.error) { console.error(formatError(handoff.error)); process.exit(2); } process.exit(handoff.code); }
+
+const url = fileUrl(target);
 const expr = arg('jsfile', null) ? fs.readFileSync(arg('jsfile'), 'utf8') : arg('js', 'document.title');
 
 (async () => {
@@ -36,4 +44,4 @@ const expr = arg('jsfile', null) ? fs.readFileSync(arg('jsfile'), 'utf8') : arg(
     if (errs.length) { console.log('ERRORS:\n' + errs.join('\n')); process.exitCode = 1; }
     else console.log('NO ERRORS');
   } finally { await browser.close(); }
-})().catch(e => { console.error('FATAL', e.message); process.exit(2); });
+})().catch(e => { console.error(formatError(e)); process.exit(2); });
