@@ -2,8 +2,9 @@
  * Capture registry: maps a chat-completion response id to the telemetry
  * record extracted from its SSE stream.
  *
- * The tap (`sse.ts`) publishes records here; `turn_end` in `index.ts` waits
- * for the matching record and persists it into the session log.
+ * The tap (`sse.ts`) publishes records here; the `turn_end` handler in
+ * `usage-capture.ts` waits for the matching record and persists it into the
+ * session log.
  */
 
 import type { LlamaSwapUsageRecord } from "./types";

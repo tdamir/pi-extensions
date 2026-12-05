@@ -7,18 +7,10 @@
  * registration, handlers) with no side effects of their own.
  *
  * Registers llama-swap as an OpenAI-compatible provider. Dynamically
- * discovers models from the llama-swap API at startup. Captures the raw SSE
- * telemetry dropped by the built-in parser — llama.cpp's `usage` and
- * `timings`, vLLM's `usage` and `metrics`, and tensorfold's
- * `tensorfold`/`speculative`/`exact_mode` diagnostics — and stores them as
- * `llama-swap-usage` custom entries in the session record.
- *
- * The detected engine (llama.cpp, vLLM, tensorfold, OpenAI) is shown in the
- * footer status line once it has been recognized, together with the response's
- * `system_fingerprint` when the engine reports one (llama.cpp: build info like
- * `b6000-6b4a3f0`, vLLM: `vllm-<version>-<hash>`). The status stays there for
- * the rest of the session (left of the tok/s rate from tokens-per-second) and
- * refreshes if the fingerprint changes, e.g. after a server upgrade or swap.
+ * discovers models from the llama-swap API at startup. The metrics/usage
+ * wiring (capturing the raw SSE telemetry dropped by the built-in parser and
+ * storing it as `llama-swap-usage` custom entries, plus the detected-engine
+ * footer status) lives in usage-capture.ts.
  *
  * The active model's load state on its llama-swap server is shown on the
  * same status line as a colored dot (green = loaded, yellow = loading,
@@ -53,6 +45,8 @@
  *   providers.ts    — provider discovery + registration (teed fetch hookup)
  *   models.ts       — /models discovery, model mapping, load status fetch
  *   model-status.ts — footer status showing the active model's load state
+ *   usage-capture.ts — telemetry persistence (turn_end → session entry),
+ *                      engine footer status, usage entry renderer
  *   sse.ts          — SSE tee + raw telemetry tap
  *   capture.ts      — response-id → telemetry record registry
  *   engines/        — one metric parser per engine (llama.cpp, vLLM, tensorfold)
@@ -67,18 +61,14 @@
  * Or place in ~/.pi/agent/extensions/ for auto-discovery (hot-reloads on /reload).
  */
 
-import { Box, Text } from "@earendil-works/pi-tui";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
-import { forgetCapture, waitForCapture } from "./capture";
 import { exportWithStatsCommand } from "./commands/export-with-stats";
 import { llamaSwapUrlCommand } from "./commands/llama-swap-url";
 import { hideStatsPanel, swapStatsCommand } from "./commands/swap-stats";
-import { pickEngine } from "./engines";
-import { formatDiagnosticsLines, formatUsageSummary } from "./format";
 import { registerModelStatus } from "./model-status";
 import { registerProviders } from "./providers";
-import type { LlamaSwapUsageRecord } from "./types";
+import { registerUsageCapture } from "./usage-capture";
 
 export default async function (pi: ExtensionAPI) {
   // ── Commands ────────────────────────────────────────────────────────────
@@ -88,22 +78,10 @@ export default async function (pi: ExtensionAPI) {
   }
 
   // ── Event handlers ──────────────────────────────────────────────────────
-  // Footer status key for the detected engine. Sorts before
-  // `tokens-per-sec`, so the engine shows up left of the tok/s rate.
-  const ENGINE_STATUS_KEY = "engine";
-  let lastEngineStatus: string | undefined;
-
-  pi.on("session_start", (_event, ctx) => {
-    lastEngineStatus = undefined;
-    ctx.ui.setStatus(ENGINE_STATUS_KEY, undefined);
-  });
-
-  // Hide the /swap-stats panel and the engine status when the session shuts
-  // down.
+  // Hide the /swap-stats panel when the session shuts down. The engine
+  // footer status is cleared by the usage-capture wiring itself.
   pi.on("session_shutdown", (_event, ctx) => {
     hideStatsPanel(ctx.ui);
-    lastEngineStatus = undefined;
-    ctx.ui.setStatus(ENGINE_STATUS_KEY, undefined);
   });
 
   // ── Providers ───────────────────────────────────────────────────────────
@@ -118,55 +96,8 @@ export default async function (pi: ExtensionAPI) {
   // wiring lives in model-status.ts.
   registerModelStatus(pi, serverUrls);
 
-  // Persist captured usage/timings into the session record, correlated via
-  // the chat completion id that pi stores as `responseId` on the message.
-  // Uses turn_end (not message_end) so the custom entry is appended AFTER
-  // the assistant message entry is already persisted, keeping the record
-  // attached directly below its message in the session file.
-  pi.on("turn_end", async (event, ctx) => {
-    const message = event.message;
-    if (message.role !== "assistant") return;
-    if (!providerIds.has(message.provider)) return;
-    if (!message.responseId) return;
-
-    const record = await waitForCapture(message.responseId);
-    forgetCapture(message.responseId);
-    if (!record) return;
-
-    record.server = message.provider;
-    pi.appendEntry("llama-swap-usage", record);
-
-    // The engine is a property of the server/model, not of a single turn, so
-    // once detected it stays in the footer (unlike the tok/s rate). The
-    // fingerprint is shown next to it when the engine reports one; it can
-    // change mid-session (server restart/upgrade), so it is part of the key.
-    const engine = pickEngine(record);
-    if (engine) {
-      const fingerprint = record.systemFingerprint;
-      const status = fingerprint
-        ? `${ctx.ui.theme.fg("muted", engine.label)} (${ctx.ui.theme.fg("dim", fingerprint)})`
-        : ctx.ui.theme.fg("muted", engine.label);
-      if (status !== lastEngineStatus) {
-        lastEngineStatus = status;
-        ctx.ui.setStatus(ENGINE_STATUS_KEY, status);
-      }
-    }
-  });
-
-  // ── Entry renderers ─────────────────────────────────────────────────────
-  pi.registerEntryRenderer("llama-swap-usage", (entry, { expanded }, theme) => {
-    const record = entry.data as LlamaSwapUsageRecord | undefined;
-    if (!record) return undefined;
-
-    const box = new Box(0, 0);
-    const serverTag = record.server ? ` [${record.server}]` : "";
-    box.addChild(new Text(theme.fg("dim", `\u26A1 llama-swap${serverTag} ${formatUsageSummary(record)}`)));
-    if (expanded) {
-      for (const line of formatDiagnosticsLines(record)) {
-        box.addChild(new Text(theme.fg("dim", line)));
-      }
-      box.addChild(new Text(theme.fg("dim", JSON.stringify(record, null, 2))));
-    }
-    return box;
-  });
+  // ── Usage/telemetry capture ───────────────────────────────────────────
+  // turn_end capture → `llama-swap-usage` entry, engine footer status, and
+  // the usage entry renderer; the wiring lives in usage-capture.ts.
+  registerUsageCapture(pi, providerIds);
 }
