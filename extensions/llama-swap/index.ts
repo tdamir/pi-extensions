@@ -1,9 +1,10 @@
 /**
  * Llama-Swap Provider Extension
  *
- * This file is the registration manifest: the single place where anything is
- * wired into pi (`pi.register*`, `pi.on`). Feature modules export plain
- * definitions (commands, provider configs, handlers) with no side effects.
+ * This file is the registration manifest: the single place where the wiring
+ * into pi (`pi.register*`, `pi.on`) is kicked off. Feature modules export
+ * plain definitions or registration functions (commands, provider
+ * registration, handlers) with no side effects of their own.
  *
  * Registers llama-swap as an OpenAI-compatible provider. Dynamically
  * discovers models from the llama-swap API at startup. Captures the raw SSE
@@ -48,16 +49,17 @@
  *     llama-swap-url.ts             — /llama-swap-url
  *     swap-stats.ts                 — /swap-stats
  *     export-with-stats.ts          — /export-with-stats
- *   config.ts     — settings.json servers read/write
- *   providers.ts  — pi provider config construction (teed fetch hookup)
- *   models.ts     — /models discovery, model mapping, load status fetch
- *   sse.ts        — SSE tee + raw telemetry tap
- *   capture.ts    — response-id → telemetry record registry
- *   engines/      — one metric parser per engine (llama.cpp, vLLM, tensorfold)
- *   format.ts     — summary/breakdown formatting
- *   stats.ts      — aggregation + report builders (shared with benchmark)
- *   export.ts     — HTML exporter loading + session-entry rewriting
- *   types.ts      — raw telemetry shapes
+ *   config.ts       — settings.json servers read/write
+ *   providers.ts    — provider discovery + registration (teed fetch hookup)
+ *   models.ts       — /models discovery, model mapping, load status fetch
+ *   model-status.ts — footer status showing the active model's load state
+ *   sse.ts          — SSE tee + raw telemetry tap
+ *   capture.ts      — response-id → telemetry record registry
+ *   engines/        — one metric parser per engine (llama.cpp, vLLM, tensorfold)
+ *   format.ts       — summary/breakdown formatting
+ *   stats.ts        — aggregation + report builders (shared with benchmark)
+ *   export.ts       — HTML exporter loading + session-entry rewriting
+ *   types.ts        — raw telemetry shapes
  *
  * Usage:
  *   pi -e ./llama-swap
@@ -66,18 +68,16 @@
  */
 
 import { Box, Text } from "@earendil-works/pi-tui";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 import { forgetCapture, waitForCapture } from "./capture";
-import { resolveServers } from "./config";
 import { exportWithStatsCommand } from "./commands/export-with-stats";
 import { llamaSwapUrlCommand } from "./commands/llama-swap-url";
 import { hideStatsPanel, swapStatsCommand } from "./commands/swap-stats";
 import { pickEngine } from "./engines";
 import { formatDiagnosticsLines, formatUsageSummary } from "./format";
-import { debugLog } from "./log";
-import { fetchModelStatus } from "./models";
-import { buildProvider } from "./providers";
+import { registerModelStatus } from "./model-status";
+import { registerProviders } from "./providers";
 import type { LlamaSwapUsageRecord } from "./types";
 
 export default async function (pi: ExtensionAPI) {
@@ -107,129 +107,16 @@ export default async function (pi: ExtensionAPI) {
   });
 
   // ── Providers ───────────────────────────────────────────────────────────
-  const servers = resolveServers();
-  if (servers.length === 0) {
-    debugLog("[llama-swap] No servers configured (llamaSwap.servers in settings.json). Providers not registered.");
-    return;
-  }
-
-  // Discover and register each server independently, so one unreachable
-  // server does not prevent the others from being registered.
-  const providerIds = new Set<string>();
-  const results = await Promise.allSettled(servers.map((server) => buildProvider(server)));
-
-  results.forEach((result, i) => {
-    const server = servers[i];
-    if (result.status === "fulfilled") {
-      pi.registerProvider(server.providerId, result.value.config);
-      providerIds.add(server.providerId);
-      debugLog(
-        `[llama-swap] Registered "${server.providerId}" (${result.value.config.models?.length ?? 0} models) from ${server.url}`,
-      );
-    } else {
-      console.error(
-        `[llama-swap] Failed to discover models from ${server.url}/models:`,
-        result.reason instanceof Error ? result.reason.message : String(result.reason),
-      );
-    }
-  });
-
-  if (providerIds.size === 0) {
-    console.error("[llama-swap] No servers responded. Providers will not be available. Is llama-swap running?");
-    return;
-  }
+  // Discovery + registration live in providers.ts; bail out when nothing
+  // could be registered so the provider-dependent wiring below is skipped.
+  const registered = await registerProviders(pi);
+  if (!registered) return;
+  const { providerIds, serverUrls } = registered;
 
   // ── Model load status ──────────────────────────────────────────────────
-  // Shows a green/yellow/red dot for the active model's load state on its
-  // llama-swap server. Checked on model change, thinking level change, and at session
-  // start (ctx.model is already updated when model_select fires), no live
-  // subscription. Key sorts between `engine` and `tokens-per-sec` on the
-  // status line.
-  const MODEL_STATUS_KEY = "model-load";
-  const serverUrls = new Map(servers.map((server) => [server.providerId, server.url]));
-  let lastLoadStatus: string | undefined;
-  // Guards against out-of-order fetches when models are switched quickly.
-  let loadStatusToken = 0;
-
-  const formatLoadState = (
-    ctx: ExtensionContext,
-    model: ExtensionContext["model"],
-    state: string | undefined,
-  ): string | undefined => {
-    // A single colored dot: green = loaded, yellow = loading, red = unloaded.
-    const theme = ctx.ui.theme;
-    let dot: string;
-    switch (state) {
-      case "loaded":
-        dot = theme.fg("success", "●");
-        break;
-      case "loading":
-        dot = theme.fg("warning", "●");
-        break;
-      case "unloaded":
-        dot = theme.fg("error", "●");
-        break;
-      default:
-        // Unknown state from a newer llama-swap: muted dot + raw value. No
-        // state (model not listed, fetch error): hide the status.
-        if (state === undefined) return undefined;
-        dot = `${theme.fg("muted", "●")} ${theme.fg("muted", state)}`;
-    }
-    if (!model) return dot;
-    // Mirror the built-in stats line: `(provider) model-id • thinking-level`.
-    // The level is omitted for non-reasoning models and spelled out when
-    // off, like the footer does.
-    let head = `(${model.provider}) ${model.id}`;
-    if (model.reasoning) {
-      const level = ctx.thinkingLevel || "off";
-      head += level === "off" ? " • thinking off" : ` • ${level}`;
-    }
-    return `${dot} ${theme.fg("dim", head)}`;
-  };
-
-  const applyLoadStatus = (
-    ctx: ExtensionContext,
-    model: ExtensionContext["model"],
-    state: string | undefined,
-  ): void => {
-    const status = formatLoadState(ctx, model, state);
-    if (status === lastLoadStatus) return;
-    lastLoadStatus = status;
-    ctx.ui.setStatus(MODEL_STATUS_KEY, status);
-  };
-
-  const refreshModelLoadStatus = async (ctx: ExtensionContext): Promise<void> => {
-    const token = ++loadStatusToken;
-    const model = ctx.model;
-    const url = model ? serverUrls.get(model.provider) : undefined;
-    let state: string | undefined;
-    if (model && url) {
-      try {
-        state = await fetchModelStatus(url, model.id);
-      } catch {
-        state = undefined;
-      }
-    }
-    if (token !== loadStatusToken) return; // superseded by a newer switch
-    applyLoadStatus(ctx, model, state);
-  };
-
-  pi.on("session_start", (_event, ctx) => {
-    lastLoadStatus = undefined;
-    void refreshModelLoadStatus(ctx);
-  });
-
-  pi.on("session_shutdown", (_event, ctx) => {
-    lastLoadStatus = undefined;
-    ctx.ui.setStatus(MODEL_STATUS_KEY, undefined);
-  });
-
-  pi.on("model_select", (_event, ctx) => refreshModelLoadStatus(ctx));
-
-  // A thinking level change can move the request to a different server-side
-  // instance, so re-check the load state. When /model also switches the
-  // model, model_select fires after this and its (later) check wins.
-  pi.on("thinking_level_select", (_event, ctx) => refreshModelLoadStatus(ctx));
+  // Green/yellow/red footer dot for the active model's load state; the
+  // wiring lives in model-status.ts.
+  registerModelStatus(pi, serverUrls);
 
   // Persist captured usage/timings into the session record, correlated via
   // the chat completion id that pi stores as `responseId` on the message.
