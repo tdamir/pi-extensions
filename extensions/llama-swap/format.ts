@@ -52,6 +52,19 @@ export function formatDiagnosticsLines(record: LlamaSwapUsageRecord): string[] {
   return diagnosticsLines(record);
 }
 
+/**
+ * Compact human-readable duration: `850ms` under a second, `12.3s` under a
+ * minute, then `4m 32s (272.0s)` / `1h 02m 03s (3723.0s)` - the raw seconds
+ * in brackets so the value stays directly comparable. For times that can span
+ * minutes or hours (LLM time, tool time, spans).
+ */
+export function formatDurationCompact(ms: number): string {
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  const seconds = `${+(ms / 1000).toFixed(1)}s`;
+  if (ms < 60_000) return seconds;
+  return `${formatDuration(ms)} (${seconds})`;
+}
+
 /** Format milliseconds as `1h 02m 03s` or `2m 03s`. */
 export function formatDuration(ms: number): string {
   const totalSeconds = Math.max(0, Math.floor(ms / 1000));

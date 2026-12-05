@@ -8,7 +8,7 @@
  *
  *   workspace/       - intermediate work files while building
  *   final/           - final deliverables
- *   task.md          - the requirement plus run metadata (model, timestamp)
+ *   task.md          - the requirement (run metadata lives in summary.md)
  *   summary.md       - execution summary written when the task ends (model,
  *                      duration, outcome, and the same llama-swap stats the
  *                      /swap-stats command shows, scoped to this run)
@@ -785,11 +785,9 @@ export default function (pi: ExtensionAPI) {
 				return;
 			}
 
-			// Persist the task with metadata
-			const profileLabel =
-				parsed.profile === "restricted"
-					? "restricted (pi built-in tools + headless-browser skill only)"
-					: "all (session tools and skills)";
+			// Persist the task. Run metadata (model, vision, tools/skills, started)
+			// is deliberately NOT part of the task - it goes into summary.md at the
+			// end of the run.
 			const skillsGuidance =
 				parsed.profile === "restricted"
 					? "- The headless-browser skill is the only skill available in this run - use it for debugging, testing and reviewing the work, but do not use it to browse the web."
@@ -803,25 +801,9 @@ export default function (pi: ExtensionAPI) {
 				taskPath,
 				`# Benchmark Task
 
-- **Model:** ${modelLabel}
-- **Vision:** ${
-				vision === "tool"
-					? blockNativeImages
-						? "tool (analyze_image only - native image input blocked)"
-						: "tool (analyze_image available - session keeps its own image handling)"
-					: "embedded (model's own image modality)"
-			}
-- **Tools/skills:** ${profileLabel}
-- **Started:** ${now.toISOString()}
 - **Working directory:** ${workDir}
 
-## Layout
-
-- \`workspace/\` - intermediate work files
-- \`final/\` - final deliverables
-- \`summary.md\` - execution summary, auto-written when the task ends
-- \`session-*.jsonl\` - copy of the pi session file, auto-written when the task ends (the single source of truth for the report)
-- \`report.html\` - HTML report (dashboard + chat, built from the session copy via pi's session exporter), auto-written when the task ends
+All paths in this task are absolute. The working directory above is NOT necessarily the agent's current working directory (\`${ctx.cwd}\`), so never rely on relative paths - always resolve against the absolute paths given here.
 
 ## Rules
 

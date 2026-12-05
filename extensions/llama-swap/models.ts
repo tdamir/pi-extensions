@@ -84,6 +84,10 @@ export interface SwapModelEntry {
       thinkingLevels?: string[];
     };
   };
+  /** Load state reported by llama-swap (e.g. `loaded`, `unloaded`). */
+  status?: {
+    value?: string;
+  };
 }
 
 /** Shape of a pi provider model config produced by `mapModel`. */
@@ -197,4 +201,19 @@ export async function discoverModels(baseUrl: string): Promise<SwapModel[]> {
   }
   const payload = (await response.json()) as { data?: SwapModelEntry[] };
   return (payload.data ?? []).map(mapModel);
+}
+
+/**
+ * Fetch one model's load state from a llama-swap server's `/models` response
+ * (`status.value`, e.g. `loaded` / `unloaded`). Resolves to `undefined` when
+ * the model is not listed or the server reports no status; throws when the
+ * server is unreachable or returns an error.
+ */
+export async function fetchModelStatus(baseUrl: string, modelId: string): Promise<string | undefined> {
+  const response = await fetch(`${baseUrl}/models`, { signal: AbortSignal.timeout(5000) });
+  if (!response.ok) {
+    throw new Error(`llama-swap API returned ${response.status}: ${response.statusText}`);
+  }
+  const payload = (await response.json()) as { data?: SwapModelEntry[] };
+  return payload.data?.find((entry) => entry.id === modelId)?.status?.value;
 }

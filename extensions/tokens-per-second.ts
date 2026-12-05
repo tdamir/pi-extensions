@@ -2,12 +2,17 @@
  * Tokens-per-second extension - shows measured token generation speed of the
  * currently running turn in the footer status bar.
  *
- * The rate is measured locally, without relying on usage metrics reported by
- * the engine/provider: every streamed delta (text, thinking, tool-call
- * arguments) is counted and converted to an approximate token count
- * (chars / CHARS_PER_TOKEN, matching pi's own estimator). Elapsed time only
- * accumulates while tokens are actually streaming, so tool execution and
- * other gaps do not drag the number down.
+ * Tokens are counted as accurately as possible:
+ * - On message_end the real token count from the provider (message.usage.output,
+ *   which engines like llama.cpp report exactly) is used for the frozen rate.
+ * - While streaming (before usage is known), deltas are estimated with a fixed
+ *   chars/4 constant (pi's own estimator). The estimate is intentionally not
+ *   calibrated from real usage: a calibrated constant drifts on code/JSON-heavy
+ *   content and makes the live number overshoot. chars/4 slightly undercounts
+ *   there, which keeps the live gauge conservative.
+ * Elapsed time only accumulates while tokens are actually streaming: the clock
+ * is frozen at the last delta (not message_end, which adds flush/finalization
+ * overhead) and tool execution gaps do not count.
  *
  * Nothing is written to the session log; the rate lives only in the footer.
  */
@@ -16,7 +21,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 
 const STATUS_KEY = "tokens-per-sec";
 const TICK_MS = 500; // status refresh interval while streaming
-const CHARS_PER_TOKEN = 3.5; // same constant pi uses in its own estimator
+const CHARS_PER_TOKEN = 4; // same constant pi uses in its own estimator (estimateTokens uses chars/4)
 
 export default function tokensPerSecondExtension(pi: ExtensionAPI) {
 	// Latest context (for ui/theme access from the timer callback).
@@ -28,6 +33,7 @@ export default function tokensPerSecondExtension(pi: ExtensionAPI) {
 
 	// The assistant message currently streaming (null between messages).
 	let streamStart: number | null = null;
+	let lastDeltaAt = 0;
 	let streamChars = 0;
 
 	let timer: ReturnType<typeof setInterval> | undefined;
@@ -50,6 +56,7 @@ export default function tokensPerSecondExtension(pi: ExtensionAPI) {
 			ms += Math.max(0, now - streamStart);
 			tokens += estTokens(streamChars);
 		}
+		// (Grace period below keeps tiny windows from showing absurd rates.)
 		// Grace period: with a tiny window the rate is meaningless (e.g. one
 		// delta within the first few hundred ms would show ~1000 tok/s).
 		if (ms < 800 || tokens <= 0) return undefined;
@@ -75,6 +82,7 @@ export default function tokensPerSecondExtension(pi: ExtensionAPI) {
 		turnStreamMs = 0;
 		turnTokens = 0;
 		streamStart = null;
+		lastDeltaAt = 0;
 		streamChars = 0;
 		if (lastRendered !== undefined) {
 			lastRendered = undefined;
@@ -111,6 +119,7 @@ export default function tokensPerSecondExtension(pi: ExtensionAPI) {
 			streamStart = Date.now();
 			if (timer === undefined) timer = setInterval(render, TICK_MS);
 		}
+		lastDeltaAt = Date.now();
 		streamChars += streamEvent.delta.length;
 		render();
 	});
@@ -119,10 +128,21 @@ export default function tokensPerSecondExtension(pi: ExtensionAPI) {
 		lastCtx = ctx;
 		if (event.message.role !== "assistant" || streamStart === null) return;
 
-		// Freeze this message's streaming time and tokens into the turn totals.
-		turnStreamMs += Math.max(0, Date.now() - streamStart);
-		turnTokens += estTokens(streamChars);
+		// Freeze this message's streaming time into the turn totals. The clock
+		// stops at the last delta: time from there to message_end is flush/
+		// finalization, not generation, and would drag the rate down.
+		turnStreamMs += Math.max(0, lastDeltaAt - streamStart);
+
+		// Prefer the real token count reported by the provider (llama.cpp
+		// reports exact counts); fall back to the local estimate otherwise.
+		const realTokens = event.message.usage?.output;
+		if (typeof realTokens === "number" && realTokens > 0) {
+			turnTokens += realTokens;
+		} else {
+			turnTokens += estTokens(streamChars);
+		}
 		streamStart = null;
+		lastDeltaAt = 0;
 		streamChars = 0;
 		stopTimer();
 		render(); // keep showing the frozen rate (e.g. while tools run)

@@ -10,7 +10,7 @@
 
 import type { ContextUsage, CustomEntry, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { normalizeTimings, pickEngine, tensorfoldPayload } from "./engines";
-import { formatDuration, formatUsageSummary } from "./format";
+import { formatDuration, formatDurationCompact, formatUsageSummary } from "./format";
 import type { LlamaSwapUsageRecord } from "./types";
 
 export interface SwapLogStats {
@@ -508,7 +508,7 @@ export function buildStatsReport(
       lines.push(row("Exact", `${stats.exactRequests}/${stats.tfRequests} requests`));
     }
     const wallMs = stats.predictedMs + stats.promptMs;
-    if (wallMs > 0) lines.push(row("LLM time", `${(wallMs / 1000).toFixed(1)}s total`));
+    if (wallMs > 0) lines.push(row("LLM time", `${formatDurationCompact(wallMs)} total`));
   };
 
   const lines: string[] = [];
@@ -531,7 +531,7 @@ export function buildStatsReport(
     if (tools.malformedArgs > 0) totals.push(`${tools.malformedArgs} malformed args`);
     lines.push(row("Tools", totals.join(" \u00B7 ")));
 
-    if (tools.totalMs > 0) lines.push(row("Tool time", `${ms(tools.totalMs)} total`));
+    if (tools.totalMs > 0) lines.push(row("Tool time", `${formatDurationCompact(tools.totalMs)} total`));
 
     // Per-tool call counts, busiest first; collapse the tail beyond 8 tools.
     const byCalls = [...tools.perTool.entries()].sort((a, b) => b[1].calls - a[1].calls);
@@ -609,7 +609,6 @@ export function buildCompactStatsReport(
 
   const row = (label: string, value: string) => `  ${paint.dim(label.padEnd(10))} ${value}`;
   const rate = (n: number, ms: number) => (ms > 0 ? (n / (ms / 1000)).toFixed(0) : undefined);
-  const dur = (value: number) => (value < 1000 ? `${Math.round(value)}ms` : `${(value / 1000).toFixed(1)}s`);
 
   const lines: string[] = [];
   lines.push(paint.bold(title));
@@ -656,7 +655,7 @@ export function buildCompactStatsReport(
       tokParts.push(`${s.promptTokens.toLocaleString()} in${cached} / ${s.completionTokens.toLocaleString()} out`);
     }
     const wallMs = s.promptMs + s.predictedMs;
-    if (wallMs > 0) tokParts.push(`LLM time ${dur(wallMs)}`);
+    if (wallMs > 0) tokParts.push(`LLM time ${formatDurationCompact(wallMs)}`);
     if (tokParts.length > 0) lines.push(row("Tokens", tokParts.join(" \u00B7 ")));
 
     const speed: string[] = [];
@@ -682,7 +681,7 @@ export function buildCompactStatsReport(
     const totals = [`${tools.calls} calls`];
     if (tools.errors > 0) totals.push(`${tools.errors} failed (${((tools.errors / tools.calls) * 100).toFixed(0)}%)`);
     if (tools.malformedArgs > 0) totals.push(`${tools.malformedArgs} malformed args`);
-    if (tools.totalMs > 0) totals.push(`time ${dur(tools.totalMs)}`);
+    if (tools.totalMs > 0) totals.push(`time ${formatDurationCompact(tools.totalMs)}`);
     if (tools.nestedCalls > 0) totals.push(`${tools.nestedCalls} nested`);
     lines.push(row("Tool calls", totals.join(" \u00B7 ")));
 
