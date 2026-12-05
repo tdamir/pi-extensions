@@ -282,11 +282,11 @@ function parseBenchmarkFlags(argText: string): {
 	return { vision, profile, rest };
 }
 
-/** provider/model id (+ thinking level) -> safe directory name, e.g. "llama-swap_qwen3-coder-8b@medium" */
-function modelSlug(provider: string, id: string, thinkingLevel?: string): string {
+/** model id (+ thinking level) -> safe directory name, e.g. "qwen3-coder-8b@medium" */
+function modelSlug(id: string, thinkingLevel?: string): string {
 	const clean = (s: string) => s.replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || "unknown";
 	const thinking = thinkingLevel && thinkingLevel !== "off" ? `@${thinkingLevel}` : "";
-	return `${clean(provider)}_${clean(id)}${thinking}`;
+	return `${clean(id)}${thinking}`;
 }
 
 function timestamp(now: Date): string {
@@ -768,7 +768,7 @@ export default function (pi: ExtensionAPI) {
 			// each other.
 			const modelLabel =
 				model.provider + "/" + model.id + (ctx.thinkingLevel && ctx.thinkingLevel !== "off" ? ` @ ${ctx.thinkingLevel}` : "");
-			const baseName = `${modelSlug(model.provider, model.id, ctx.thinkingLevel)}${parsed.profile === "all" ? "-all" : ""}-vision-${vision}`;
+			const baseName = `${modelSlug(model.id, ctx.thinkingLevel)}${parsed.profile === "all" ? "-all" : ""}-vision-${vision}`;
 			const now = new Date();
 			let workDir = resolve(ctx.cwd, BENCHMARKS_DIR, baseName);
 			if (existsSync(workDir)) {
