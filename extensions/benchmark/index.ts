@@ -799,18 +799,23 @@ export default function (pi: ExtensionAPI) {
 			const taskPath = join(workDir, "task.md");
 			writeFileSync(
 				taskPath,
-				`# Benchmark Task
+				`# Task
 
-- **Working directory:** ${workDir}
+## Objective
 
-All paths in this task are absolute. The working directory above is NOT necessarily the agent's current working directory (\`${ctx.cwd}\`), so never rely on relative paths - always resolve against the absolute paths given here.
+Complete the task specified in the Requirement section below.
+
+## Working environment
+
+- **Workspace folder:** ${workspaceDir} - put helper scripts and any other intermediate files here.
+- **Deliverables folder:** ${finalDir} - put ALL final deliverables here.
+
+Both paths are absolute and are NOT necessarily under the agent's current working directory (\`${ctx.cwd}\`), so never rely on relative paths - always resolve against the absolute paths given here.
 
 ## Rules
 
-- Do NOT look up, browse, read, copy, or reuse anything else on the file system or in the working folder.
-- If you need to create helper scripts or other files needed for completing the task, put them in ${workspaceDir} folder.
-- Put ALL final deliverables in ${finalDir} folder.
-- Do not create or modify anything outside the working folder.
+- Work only inside the two folders defined under "Working environment" - do NOT look up, browse, read, copy, or reuse anything else on the file system, and do NOT create or modify anything outside them.
+- If something is created accidentally outside the working environment, leave it there - do NOT clean it up or move it, since that would mean touching files outside your working environment.
 
 ## Skills and Tools
 ${skillsGuidance}${visionGuidance}
